@@ -75,6 +75,13 @@ def test_parse_accepts_bytes(sample_result_json_bytes: bytes) -> None:
     assert len(result.participants) == 2
 
 
+def test_parse_accepts_utf8_bom(sample_result_json_bytes: bytes) -> None:
+    result = parse(b"\xef\xbb\xbf" + sample_result_json_bytes)
+
+    assert len(result.messages) == 11
+    assert len(result.participants) == 2
+
+
 def test_parse_accepts_str(sample_result_json: dict[str, Any]) -> None:
     payload = json.dumps(sample_result_json, ensure_ascii=False)
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
@@ -12,6 +14,8 @@ from bot.states.session import ReportStates
 from core.models import ReportConfig
 from core.parser import ParserError, TelegramParser
 
+logger = logging.getLogger(__name__)
+
 NON_JSON_TEXT = (
     "Пожалуйста, отправьте файл экспорта Telegram в формате JSON "
     "(result.json)."
@@ -19,6 +23,9 @@ NON_JSON_TEXT = (
 FILE_TOO_LARGE_TEXT = (
     "Файл превышает лимит 20 МБ. "
     "Пожалуйста, экспортируйте историю без медиафайлов."
+)
+DOWNLOAD_ERROR_TEXT = (
+    "Не удалось скачать файл. Попробуйте отправить его ещё раз."
 )
 
 
@@ -34,8 +41,19 @@ async def upload_handler(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer(FILE_TOO_LARGE_TEXT)
         return
 
-    downloaded = await bot.download(document)
-    raw_content = _read_content(downloaded)
+    try:
+        downloaded = await bot.download(document)
+        raw_content = _read_content(downloaded)
+    except Exception:
+        logger.exception("Не удалось скачать загруженный файл")
+        await state.set_data({})
+        await state.set_state(ReportStates.waiting_for_file)
+        await message.answer(DOWNLOAD_ERROR_TEXT)
+        return
+
+    if len(raw_content) > MAX_FILE_SIZE:
+        await message.answer(FILE_TOO_LARGE_TEXT)
+        return
 
     user = message.from_user
     parser = TelegramParser(
@@ -82,5 +100,8 @@ def _read_content(downloaded: object) -> bytes:
         return bytes(downloaded)
     reader = getattr(downloaded, "read", None)
     if callable(reader):
+        seek = getattr(downloaded, "seek", None)
+        if callable(seek):
+            seek(0)
         return reader()
     return bytes(downloaded)  # type: ignore[arg-type]

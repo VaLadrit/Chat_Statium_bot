@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
+import logging
+
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
@@ -22,13 +26,36 @@ from bot.keyboards.inline import (
 )
 from bot.states.session import ReportStates
 from core.analyzer import ChatAnalyzer
-from core.formatter import ChatFormatter
+from core.formatter import ChatFormatter, balance_html_chunks
 from core.models import ReportConfig
+from core.parser import ParseResult
 from core.visualizer import ChatVisualizer
+
+logger = logging.getLogger(__name__)
 
 UPLOAD_REQUIRED_TEXT = "Сначала загрузите файл экспорта чата."
 UNKNOWN_SETTING_TEXT = "Неизвестная настройка."
 GENERATING_TEXT = "Генерирую карточки и отчёт..."
+GENERATION_ERROR_TEXT = (
+    "Не удалось сгенерировать отчёт. Попробуйте загрузить файл заново."
+)
+
+
+def _build_report(
+    parse_result: ParseResult,
+    config: ReportConfig,
+) -> tuple[io.BytesIO, io.BytesIO, list[str]]:
+    """Считает статистику и готовит изображения и части текста в фоне."""
+    overall = ChatAnalyzer().analyze(
+        parse_result.messages,
+        parse_result.participants,
+    )
+    visualizer = ChatVisualizer()
+    return (
+        visualizer.render_title_card(overall),
+        visualizer.render_heatmap(overall),
+        ChatFormatter().format_chunks(overall, config),
+    )
 
 
 async def open_section_handler(callback: CallbackQuery, state: FSMContext) -> None:
@@ -109,40 +136,51 @@ async def generate_report_handler(
     if not isinstance(config, ReportConfig):
         config = ReportConfig()
 
-    await callback.message.edit_text(GENERATING_TEXT)
+    try:
+        await callback.message.edit_text(GENERATING_TEXT)
+    except Exception:
+        logger.warning("Не удалось обновить сообщение о генерации")
+        await callback.message.answer(GENERATING_TEXT)
     await callback.answer()
     await state.set_state(ReportStates.generating)
 
-    overall = ChatAnalyzer().analyze(
-        parse_result.messages,
-        parse_result.participants,
-    )
-    visualizer = ChatVisualizer()
-    title_card = visualizer.render_title_card(overall)
-    heatmap = visualizer.render_heatmap(overall)
+    try:
+        title_card, heatmap, chunks = await asyncio.to_thread(
+            _build_report,
+            parse_result,
+            config,
+        )
 
-    chat_id = callback.message.chat.id
-    await bot.send_media_group(
-        chat_id=chat_id,
-        media=[
-            InputMediaPhoto(
-                media=BufferedInputFile(
-                    title_card.getvalue(),
-                    filename="title.png",
-                )
-            ),
-            InputMediaPhoto(
-                media=BufferedInputFile(
-                    heatmap.getvalue(),
-                    filename="heatmap.png",
-                )
-            ),
-        ],
-    )
+        chat_id = callback.message.chat.id
+        await bot.send_media_group(
+            chat_id=chat_id,
+            media=[
+                InputMediaPhoto(
+                    media=BufferedInputFile(
+                        title_card.getvalue(),
+                        filename="title.png",
+                    )
+                ),
+                InputMediaPhoto(
+                    media=BufferedInputFile(
+                        heatmap.getvalue(),
+                        filename="heatmap.png",
+                    )
+                ),
+            ],
+        )
 
-    formatter = ChatFormatter()
-    for chunk in formatter.format_chunks(overall, config):
-        await bot.send_message(chat_id=chat_id, text=chunk)
+        for chunk in balance_html_chunks(chunks):
+            await bot.send_message(
+                chat_id=chat_id,
+                text=chunk,
+                parse_mode="HTML",
+            )
+    except Exception:
+        logger.exception("Не удалось сгенерировать отчёт")
+        await state.clear()
+        await callback.message.answer(GENERATION_ERROR_TEXT)
+        return
 
     await state.clear()
 

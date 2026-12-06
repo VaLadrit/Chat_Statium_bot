@@ -15,7 +15,7 @@ _WORD_PATTERN = re.compile(r"[^\W\d_]+", re.UNICODE)
 _URL_TRAILING_CHARS = ".,;:!?)]}'\"»"
 
 # Базовые стоп-слова: предлоги, союзы, местоимения, частицы и служебные слова.
-STOP_WORDS: frozenset[str] = frozenset(
+_RUSSIAN_STOP_WORDS: frozenset[str] = frozenset(
     {
         "и",
         "в",
@@ -76,14 +76,85 @@ STOP_WORDS: frozenset[str] = frozenset(
     }
 )
 
+_ENGLISH_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "him",
+        "his",
+        "i",
+        "if",
+        "in",
+        "is",
+        "it",
+        "its",
+        "may",
+        "me",
+        "might",
+        "must",
+        "my",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "she",
+        "should",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "us",
+        "was",
+        "we",
+        "were",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
+
+STOP_WORDS: frozenset[str] = _RUSSIAN_STOP_WORDS | _ENGLISH_STOP_WORDS
+
 _PARASITES: frozenset[str] = frozenset({"короче", "типа", "блин"})
 
 # Корни мата с защитой от ложных срабатываний: слова вроде «колебания»,
 # «употреблять», «хлеб», «бляха», «хутор» не должны детектироваться.
 _PROFANITY_PATTERNS = (
-    re.compile(r"ху[йеёяю]"),
+    re.compile(r"ху[йеёяюи]"),
     re.compile(r"пизд"),
     re.compile(r"(?<![а-яё])бля[дт]"),
+    re.compile(r"(?<![а-яё])бля(?![а-яё])"),
     re.compile(
         r"(?:(?<![а-яё])|"
         r"(?:за|на|вы|у|по|от|про|до|раз|с|из|пере|под|над|об|при|вз|ис|без|рас|недо|не|о))"

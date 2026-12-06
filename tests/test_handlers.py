@@ -101,6 +101,7 @@ from core.parser import (
     InvalidTelegramJsonError,
     NotEnoughParticipantsError,
     ParseResult,
+    TelegramParser,
 )
 
 USER_ID = 1001
@@ -428,6 +429,43 @@ async def test_upload_accepts_file_exactly_at_limit(
     assert await state.get_state() == ReportStates.configuring.state
 
 
+async def test_upload_rejects_oversized_content_when_size_is_missing(
+    state: FSMContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await state.set_state(ReportStates.waiting_for_file)
+    monkeypatch.setattr("bot.handlers.upload.MAX_FILE_SIZE", 4)
+    document = make_document(file_size=None)
+    message = make_message(document=document)
+    bot = make_bot()
+    bot.download.return_value = io.BytesIO(b"12345")
+
+    await upload_handler(message, state, bot)
+
+    assert call_text(message.answer) == (
+        "Файл превышает лимит 20 МБ. "
+        "Пожалуйста, экспортируйте историю без медиафайлов."
+    )
+    bot.download.assert_awaited_once_with(document)
+    assert await state.get_state() == ReportStates.waiting_for_file.state
+
+
+async def test_upload_handles_download_failure(
+    state: FSMContext,
+) -> None:
+    await state.set_state(ReportStates.waiting_for_file)
+    document = make_document()
+    message = make_message(document=document)
+    bot = make_bot()
+    bot.download.side_effect = RuntimeError("network is down")
+
+    await upload_handler(message, state, bot)
+
+    assert "Не удалось скачать файл" in call_text(message.answer)
+    assert await state.get_state() == ReportStates.waiting_for_file.state
+    assert await state.get_data() == {}
+
+
 async def test_upload_passes_requester_and_raw_content_to_parser(
     state: FSMContext,
 ) -> None:
@@ -722,7 +760,123 @@ async def test_full_fsm_scenario_from_start_to_report(
     assert "Боб" in report_text
     assert "ТОП СЛОВ ЧАТА" not in report_text
     assert all(len(chunk) <= 4096 for chunk in sent_texts(bot))
+    assert all(
+        call.kwargs.get("parse_mode") == "HTML"
+        for call in bot.send_message.call_args_list
+    )
 
     generate_callback.answer.assert_awaited()
     assert await state.get_state() is None
     assert await state.get_data() == {}
+
+
+async def test_generate_with_default_config_includes_lexical_metrics(
+    state: FSMContext,
+    sample_result_json_bytes: bytes,
+) -> None:
+    parse_result = TelegramParser(
+        requester_id=USER_ID,
+        requester_username=USERNAME,
+    ).parse(sample_result_json_bytes)
+    await seed_state(
+        state,
+        config=ReportConfig(),
+        parse_result=parse_result,
+    )
+    callback = make_callback(CALLBACK_GENERATE)
+    bot = make_bot()
+
+    await generate_report_handler(callback, state, bot)
+
+    report_text = "\n".join(sent_texts(bot))
+    assert "ТОП СЛОВ ЧАТА:" in report_text
+    assert "ТОП СЛОВ ЧАТА: нет" not in report_text
+    assert "- Топ букв: нет" not in report_text
+
+
+async def test_generation_falls_back_when_status_message_cannot_be_edited(
+    state: FSMContext,
+    sample_result_json_bytes: bytes,
+) -> None:
+    parse_result = TelegramParser().parse(sample_result_json_bytes)
+    await seed_state(
+        state,
+        config=ReportConfig(),
+        parse_result=parse_result,
+    )
+    callback = make_callback(CALLBACK_GENERATE)
+    callback.message.edit_text = AsyncMock(side_effect=RuntimeError("edit failed"))
+    bot = make_bot()
+
+    await generate_report_handler(callback, state, bot)
+
+    assert call_text(callback.message.answer) == "Генерирую карточки и отчёт..."
+    callback.answer.assert_awaited()
+    bot.send_media_group.assert_awaited_once()
+    bot.send_message.assert_awaited()
+    assert await state.get_state() is None
+    assert await state.get_data() == {}
+
+
+# ---------------------------------------------------------------------------
+# Подготовка к релизу: очистка состояния, поток загрузки, ошибки генерации
+# ---------------------------------------------------------------------------
+
+
+async def test_start_clears_stale_state_data(state: FSMContext) -> None:
+    await state.set_data(
+        {
+            "parse_result": object(),
+            "config": ReportConfig(total_messages=False),
+        }
+    )
+
+    await start_handler(make_message(), state)
+
+    assert await state.get_data() == {}
+    assert await state.get_state() == ReportStates.waiting_for_file.state
+
+
+async def test_upload_reads_downloaded_stream_from_start(
+    state: FSMContext,
+    sample_result_json_bytes: bytes,
+) -> None:
+    await state.set_state(ReportStates.waiting_for_file)
+    document = make_document(file_size=len(sample_result_json_bytes))
+    message = make_message(document=document)
+    bot = make_bot()
+    stream = io.BytesIO(sample_result_json_bytes)
+    stream.seek(0, io.SEEK_END)
+    bot.download.return_value = stream
+
+    await upload_handler(message, state, bot)
+
+    assert await state.get_state() == ReportStates.configuring.state
+
+
+async def test_generation_failure_reports_error_and_clears_state(
+    state: FSMContext,
+    sample_result_json_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parse_result = TelegramParser().parse(sample_result_json_bytes)
+    await seed_state(
+        state,
+        config=ReportConfig(),
+        parse_result=parse_result,
+    )
+    callback = make_callback(CALLBACK_GENERATE)
+    bot = make_bot()
+
+    def fail_build(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("bot.handlers.settings._build_report", fail_build)
+
+    await generate_report_handler(callback, state, bot)
+
+    assert "Не удалось сгенерировать отчёт" in call_text(callback.message.answer)
+    assert await state.get_state() is None
+    assert await state.get_data() == {}
+    bot.send_media_group.assert_not_awaited()
+    bot.send_message.assert_not_awaited()

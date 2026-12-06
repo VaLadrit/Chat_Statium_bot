@@ -36,11 +36,12 @@
 
 from __future__ import annotations
 
+import html
 import re
 
 import pytest
 
-from core.formatter import ChatFormatter
+from core.formatter import ChatFormatter, balance_html_chunks
 from core.models import OverallStats, ParticipantStats, ReportConfig
 
 ALICE_ID = "user1001"
@@ -68,8 +69,8 @@ HTML_TAG_PATTERN = re.compile(r"</?[a-zA-Z][^>]*>")
 
 
 def visible(text: str) -> str:
-    """Убирает HTML-теги, чтобы проверять именно видимый пользователю текст."""
-    return HTML_TAG_PATTERN.sub("", text)
+    """Убирает HTML-теги и раскрывает сущности для проверки видимого текста."""
+    return html.unescape(HTML_TAG_PATTERN.sub("", text))
 
 
 def assert_no_emoji(text: str) -> None:
@@ -289,6 +290,15 @@ def test_requester_block_is_marked_and_second_is_not(
     assert "Алиса (Вы):" in report
     assert "Боб:" in report
     assert "Боб (Вы):" not in report
+
+
+def test_chat_top_words_are_preceded_by_separator(
+    formatter: ChatFormatter,
+    default_stats: OverallStats,
+) -> None:
+    report = visible(formatter.format(default_stats, ReportConfig()))
+
+    assert ("=" * 40) + "\nТОП СЛОВ ЧАТА:" in report
 
 
 # ---------------------------------------------------------------------------
@@ -714,3 +724,113 @@ def test_format_does_not_mutate_inputs(
 
     assert default_stats.model_dump() == stats_before
     assert config.model_dump() == config_before
+
+
+def test_report_uses_html_markup(
+    formatter: ChatFormatter,
+    default_stats: OverallStats,
+) -> None:
+    report = formatter.format(default_stats, ReportConfig())
+
+    assert "<b>" in report and "</b>" in report
+    assert "<code>" in report and "</code>" in report
+    assert "<pre>" in report and "</pre>" in report
+
+
+# ---------------------------------------------------------------------------
+# Безопасность HTML и отсутствие эмодзи в пользовательских данных
+# ---------------------------------------------------------------------------
+
+
+def test_display_names_are_html_escaped(formatter: ChatFormatter) -> None:
+    stats = make_stats(
+        alice_name="A & B <C>",
+        bob_name="D > E",
+    )
+
+    report = formatter.format(stats, ReportConfig())
+
+    assert "A &amp; B &lt;C&gt;" in report
+    assert "D &gt; E" in report
+    assert "<C>" not in report
+    assert "D > E" not in report
+
+
+def test_top_words_are_html_escaped(formatter: ChatFormatter) -> None:
+    stats = make_stats(
+        alice_top_words=[("<b>слово", 2)],
+        bob_top_words=[],
+    )
+
+    report = formatter.format(stats, ReportConfig())
+
+    assert "&lt;b&gt;слово" in report
+    assert "<b>слово" not in report
+
+
+def test_display_names_are_cleared_of_emoji(formatter: ChatFormatter) -> None:
+    stats = make_stats(
+        alice_name="Алиса 😀",
+        bob_name="Боб 🎉",
+    )
+
+    report = formatter.format(stats, ReportConfig())
+
+    assert_no_emoji(report)
+    assert "Алиса" in visible(report)
+    assert "Боб" in visible(report)
+
+
+def test_empty_display_name_falls_back_to_user_id(formatter: ChatFormatter) -> None:
+    stats = make_stats(
+        alice_name="😀",
+        bob_name="",
+    )
+
+    report = visible(formatter.format(stats, ReportConfig()))
+
+    assert ALICE_ID in report
+    assert BOB_ID in report
+
+
+def test_header_uses_html_entity_for_ampersand(
+    formatter: ChatFormatter,
+    default_stats: OverallStats,
+) -> None:
+    report = formatter.format(default_stats, ReportConfig())
+
+    assert "Алиса &amp; Боб" in report
+    assert "Алиса & Боб" not in report
+
+
+def test_balance_html_chunks_reopens_tags_on_boundaries() -> None:
+    balanced = balance_html_chunks(["<pre>a\n", "b\n", "c</pre>\n"])
+
+    assert balanced == [
+        "<pre>a\n</pre>",
+        "<pre>b\n</pre>",
+        "<pre>c</pre>\n",
+    ]
+
+
+def test_balance_html_chunks_handles_nested_tags() -> None:
+    balanced = balance_html_chunks(["<pre><code>a\n", "b</code></pre>\n"])
+
+    assert balanced == [
+        "<pre><code>a\n</code></pre>",
+        "<pre><code>b</code></pre>\n",
+    ]
+
+
+def test_long_report_chunks_are_html_balanced(formatter: ChatFormatter) -> None:
+    long_name = "ОченьДлинноеИмяУчастника" * 15
+    stats = make_stats(alice_name=long_name, bob_name=long_name)
+
+    chunks = balance_html_chunks(
+        formatter.format_chunks(stats, ReportConfig())
+    )
+
+    assert len(chunks) > 1
+    for chunk in chunks:
+        for tag in ("b", "code", "pre"):
+            assert chunk.count(f"<{tag}>") == chunk.count(f"</{tag}>")

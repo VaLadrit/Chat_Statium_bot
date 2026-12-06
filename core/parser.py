@@ -183,7 +183,7 @@ class TelegramParser:
             return raw
         if isinstance(raw, bytes):
             try:
-                raw = raw.decode("utf-8")
+                raw = raw.decode("utf-8-sig")
             except UnicodeDecodeError as exc:
                 raise InvalidTelegramJsonError(
                     "Файл не является корректным JSON-экспортом Telegram: "

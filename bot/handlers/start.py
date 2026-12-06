@@ -22,6 +22,7 @@ START_TEXT = (
 
 async def start_handler(message: Message, state: FSMContext) -> None:
     """Отправляет инструкцию и переводит бота в ожидание файла."""
+    await state.clear()
     await state.set_state(ReportStates.waiting_for_file)
     await message.answer(START_TEXT)
 

@@ -310,6 +310,8 @@ def test_count_letters_empty_or_no_letters_returns_empty(
         "блядь",
         "блять",
         "бляди",
+        "бля",
+        "хуи",
         "ебать",
         "ебал",
         "заебал",
@@ -335,6 +337,7 @@ def test_find_profanity_detects_profane_words(
         "сукно",
         "хутор",
         "бляха",
+        "бляшка",
         "учебник",
         "требовать",
         "хлеб",
@@ -511,3 +514,14 @@ def test_process_does_not_ignore_non_forwarded_message(
 
     assert result.words
     assert result.profanity == ["хуй"]
+
+
+@pytest.mark.parametrize(
+    "stop_word",
+    ["the", "and", "is", "to", "of", "a", "in", "you"],
+)
+def test_lemmatize_filters_english_stop_words(
+    processor: TextProcessor,
+    stop_word: str,
+) -> None:
+    assert processor.lemmatize(stop_word) == []

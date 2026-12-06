@@ -2,11 +2,96 @@
 
 from __future__ import annotations
 
+import html
+import re
+
 from core.models import OverallStats, ParticipantStats, ReportConfig
 
 DEFAULT_MESSAGE_LIMIT = 4000
 _WEEKDAY_LABELS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 _SEPARATOR = "=" * 40
+_TAG_PATTERN = re.compile(r"</?([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>")
+
+# Эмодзи и их модификаторы не должны попадать в отчёт даже из имён участников.
+_EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001f000-\U0001faff"
+    "\u00a9\u00ae\u2122\u2139"
+    "\u2194-\u2199\u21a9-\u21aa"
+    "\u231a-\u231b\u2328\u23cf\u23e9-\u23f3\u23f8-\u23fa"
+    "\u24c2\u25aa-\u25ab\u25b6\u25c0\u25fb-\u25fe"
+    "\u2600-\u27bf"
+    "\u2934-\u2935\u2b05-\u2b07\u2b1b-\u2b1c\u2b50\u2b55"
+    "\u3030\u303d\u3297\u3299\ufe0f\u200d\u20e3"
+    "]"
+)
+
+
+def _clean(text: str) -> str:
+    """Убирает эмодзи, лишние пробелы и экранирует HTML-спецсимволы."""
+    without_emoji = _EMOJI_PATTERN.sub("", text)
+    normalized = " ".join(without_emoji.split())
+    return html.escape(normalized, quote=False)
+
+
+def _display_name(participant: ParticipantStats) -> str:
+    """Возвращает безопасное для HTML имя участника с фоллбэком на user_id."""
+    return _clean(participant.display_name) or _clean(participant.user_id)
+
+
+def _bold(text: str) -> str:
+    return f"<b>{text}</b>"
+
+
+def _code(text: str) -> str:
+    return f"<code>{text}</code>"
+
+
+def _pre(lines: list[str]) -> str:
+    return "<pre>" + "\n".join(lines) + "</pre>"
+
+
+def _safe_cut(text: str, limit: int) -> int:
+    """Ищет безопасную позицию разреза, не разрывая HTML-тег или сущность."""
+    cut = limit
+    last_open = text.rfind("<", 0, cut)
+    last_close = text.rfind(">", 0, cut)
+    if last_open > last_close:
+        cut = last_open
+
+    last_ampersand = text.rfind("&", 0, cut)
+    last_semicolon = text.rfind(";", 0, cut)
+    if last_ampersand > last_semicolon:
+        cut = last_ampersand
+
+    return max(cut, 1)
+
+
+def balance_html_chunks(chunks: list[str]) -> list[str]:
+    """Закрывает и заново открывает HTML-теги на границах частей сообщения."""
+    open_tags: list[tuple[str, str]] = []
+    balanced: list[str] = []
+
+    for chunk in chunks:
+        prefix = "".join(opening for _, opening in open_tags)
+        tags = list(open_tags)
+
+        for match in _TAG_PATTERN.finditer(chunk):
+            tag = match.group(1).lower()
+            raw_tag = match.group(0)
+            if raw_tag.startswith("</"):
+                for index in range(len(tags) - 1, -1, -1):
+                    if tags[index][0] == tag:
+                        del tags[index:]
+                        break
+            elif not raw_tag.endswith("/>"):
+                tags.append((tag, raw_tag))
+
+        suffix = "".join(f"</{tag}>" for tag, _ in reversed(tags))
+        balanced.append(f"{prefix}{chunk}{suffix}")
+        open_tags = tags
+
+    return balanced
 
 
 class ChatFormatter:
@@ -16,8 +101,11 @@ class ChatFormatter:
         """Собирает полный текст отчёта с учётом флагов ``ReportConfig``."""
         participants = self._ordered_participants(stats)
         lines: list[str] = [
-            "СТАТИСТИКА ДИАЛОГА: "
-            f"{participants[0].display_name} & {participants[1].display_name}",
+            _bold(
+                "СТАТИСТИКА ДИАЛОГА: "
+                f"{_display_name(participants[0])} &amp; "
+                f"{_display_name(participants[1])}"
+            ),
             _SEPARATOR,
             "",
         ]
@@ -33,6 +121,7 @@ class ChatFormatter:
             lines.append("")
 
         if config.top_words:
+            lines.append(_SEPARATOR)
             lines.extend(self._top_words(stats))
             lines.append("")
 
@@ -63,7 +152,7 @@ class ChatFormatter:
         while len(remaining) > limit:
             cut = remaining.rfind("\n", 0, limit)
             if cut == -1:
-                cut = limit
+                cut = _safe_cut(remaining, limit)
             else:
                 cut += 1
             chunks.append(remaining[:cut])
@@ -90,7 +179,7 @@ class ChatFormatter:
         participant: ParticipantStats,
         config: ReportConfig,
     ) -> list[str]:
-        title = participant.display_name
+        title = _display_name(participant)
         if participant.is_requester:
             title += " (Вы)"
         lines = [f"{title}:"]
@@ -133,13 +222,13 @@ class ChatFormatter:
                 f"Ссылки: {participant.links_count:,}"
             )
 
-        return lines
+        return [_bold(lines[0])] + [_code(line) for line in lines[1:]]
 
     @staticmethod
     def _format_ranked(values: list[tuple[str, int]]) -> str:
         if not values:
             return "нет"
-        return ", ".join(f"{value} ({count:,})" for value, count in values)
+        return ", ".join(f"{_clean(value)} ({count:,})" for value, count in values)
 
     def _words_by_weekday(
         self,
@@ -152,11 +241,12 @@ class ChatFormatter:
             lines.append(
                 f"{label}: "
                 + ", ".join(
-                    f"{participant.display_name} — {counts.get(participant.user_id, 0):,}"
+                    f"{_display_name(participant)} — "
+                    f"{counts.get(participant.user_id, 0):,}"
                     for participant in participants
                 )
             )
-        return lines
+        return [_pre(lines)]
 
     def _words_by_hour(
         self,
@@ -169,11 +259,12 @@ class ChatFormatter:
             lines.append(
                 f"{hour:02d}: "
                 + ", ".join(
-                    f"{participant.display_name} — {counts.get(participant.user_id, 0):,}"
+                    f"{_display_name(participant)} — "
+                    f"{counts.get(participant.user_id, 0):,}"
                     for participant in participants
                 )
             )
-        return lines
+        return [_pre(lines)]
 
     @staticmethod
     def _top_words(stats: OverallStats) -> list[str]:
@@ -183,10 +274,10 @@ class ChatFormatter:
                 totals[word] = totals.get(word, 0) + count
 
         if not totals:
-            return ["ТОП СЛОВ ЧАТА: нет"]
+            return [_pre(["ТОП СЛОВ ЧАТА: нет"])]
 
         lines = ["ТОП СЛОВ ЧАТА:"]
         ranked = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
         for index, (word, count) in enumerate(ranked, start=1):
-            lines.append(f"{index}. {word} — {count:,}")
-        return lines
+            lines.append(f"{index}. {_clean(word)} — {count:,}")
+        return [_pre(lines)]

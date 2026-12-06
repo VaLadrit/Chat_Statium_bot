@@ -1,28 +1,30 @@
 """Тесты аналитического движка бизнес-метрик (этап 4).
 
-Контракт модуля ``core.analyzer`` (фиксируется тестами, реализации пока нет):
+Контракт модуля ``core.analyzer``:
 
 - ``ChatAnalyzer().analyze(messages, participants)`` принимает список
   ``ParsedMessage`` (результат парсера) и ровно двух ``ParticipantStats``
-  (запросивший отчёт — первым) и возвращает ``OverallStats``;
+  с уникальными ``user_id`` (запросивший отчёт — первым) и возвращает
+  ``OverallStats``;
 - входные ``ParticipantStats`` не мутируются, результат содержит новые
   объекты с теми же ``user_id``, ``display_name`` и ``is_requester``;
 - ``total_words`` считает все слова текста (включая стоп-слова), но не
-  учитывает ссылки и текст пересланных сообщений;
+  учитывает ссылки и текст пересланных сообщений; ``links_count`` также
+  не учитывает ссылки из пересланных сообщений;
 - средние величины считаются как ``total / total_messages`` и равны ``0.0``
   при отсутствии сообщений;
 - «Открытие чата в новый день»: первое сообщение в календарных сутках после
   ``05:00:00`` при паузе не менее 90 минут от предыдущего сообщения чата;
 - «Открытие беседы»: сообщение не-реплай после паузы не менее 180 минут;
+- первое сообщение чата не может открыть день или беседу: предыдущего
+  сообщения для расчёта паузы ещё нет;
 - ``heatmap_matrix`` — матрица 7x24 (0 = понедельник ... 6 = воскресенье,
   0...23 — часы) с количеством сообщений;
 - ``words_by_weekday`` / ``words_by_hour`` содержат все ключи 0..6 / 0..23,
   внутри — количество слов по каждому ``user_id``;
 - медиа-счётчики: photo, video_file, voice_message, sticker и прочие медиа,
-  а также ссылки из ``links_count``.
-
-На этапе Red реализации ``core.analyzer`` ещё нет, поэтому модуль ожидаемо
-падает уже на импорте.
+  а также ссылки из ``links_count``;
+- сообщения сортируются по дате, исходный список и объекты не изменяются.
 """
 
 from __future__ import annotations
@@ -599,3 +601,385 @@ def test_analyzer_accepts_parser_output(
         participant.user_id for participant in parsed.participants
     ]
     assert sum(sum(row) for row in result.heatmap_matrix) == len(parsed.messages)
+
+
+# ---------------------------------------------------------------------------
+# Лексика: топ слов, букв и обсценной лексики
+# ---------------------------------------------------------------------------
+
+
+def test_top_words_are_lemmatized_sorted_and_counted_per_participant() -> None:
+    messages = [
+        message(1, MONDAY_0900, text="машины машины коты"),
+        bob_message(2, MONDAY_0900, text="коты коты собака"),
+    ]
+
+    result = analyze(messages)
+
+    alice = stats_for(result, ALICE_ID)
+    bob = stats_for(result, BOB_ID)
+    assert alice.top_words[:2] == [("машина", 2), ("кот", 1)]
+    assert bob.top_words[:2] == [("кот", 2), ("собака", 1)]
+
+
+def test_top_words_exclude_stop_words() -> None:
+    result = analyze([message(1, MONDAY_0900, text="и в не машины")])
+
+    assert stats_for(result, ALICE_ID).top_words == [("машина", 1)]
+
+
+def test_top_words_ignore_links_and_forwarded_messages() -> None:
+    messages = [
+        message(1, MONDAY_0900, text="машины https://example.com"),
+        message(2, MONDAY_0900, text="коты", is_forward=True),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, ALICE_ID).top_words == [("машина", 1)]
+
+
+def test_top_letters_are_counted_per_participant() -> None:
+    messages = [
+        message(1, MONDAY_0900, text="аааб"),
+        bob_message(2, MONDAY_0900, text="бб"),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, ALICE_ID).top_letters == [("а", 3), ("б", 1)]
+    assert stats_for(result, BOB_ID).top_letters == [("б", 2)]
+
+
+def test_profanity_count_and_percentage_are_computed() -> None:
+    messages = [
+        message(1, MONDAY_0900, text="хуй хуй привет"),
+        bob_message(2, MONDAY_0900, text="привет"),
+    ]
+
+    result = analyze(messages)
+
+    alice = stats_for(result, ALICE_ID)
+    bob = stats_for(result, BOB_ID)
+    assert alice.profanity_count == 2
+    assert alice.profanity_percentage == pytest.approx(2 / 3 * 100)
+    assert alice.top_profanity == [("хуй", 2)]
+    assert bob.profanity_count == 0
+    assert bob.profanity_percentage == 0.0
+    assert bob.top_profanity == []
+
+
+def test_profanity_is_not_counted_in_forwarded_messages() -> None:
+    result = analyze(
+        [
+            message(1, MONDAY_0900, text="привет"),
+            message(2, MONDAY_0900, text="хуй", is_forward=True),
+        ]
+    )
+
+    alice = stats_for(result, ALICE_ID)
+    assert alice.total_words == 1
+    assert alice.profanity_count == 0
+    assert alice.profanity_percentage == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Порядок сообщений, границы и повторные открытия
+# ---------------------------------------------------------------------------
+
+
+def test_analyzer_sorts_messages_before_calculating_metrics() -> None:
+    messages = [
+        bob_message(3, MONDAY_0900 + timedelta(minutes=200), text="Снова привет"),
+        message(2, MONDAY_0900 + timedelta(minutes=10), text="Как дела"),
+        message(1, MONDAY_0900, text="Привет"),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, ALICE_ID).total_messages == 2
+    assert stats_for(result, BOB_ID).total_messages == 1
+    assert stats_for(result, BOB_ID).conversation_openings_count == 1
+    assert result.heatmap_matrix[0][9] == 2
+    assert result.heatmap_matrix[0][12] == 1
+
+
+def test_analyzer_does_not_reorder_or_mutate_input_messages() -> None:
+    messages = [
+        bob_message(2, MONDAY_0900 + timedelta(minutes=5), text="Второй"),
+        message(1, MONDAY_0900, text="Первый"),
+    ]
+    original_ids = [item.id for item in messages]
+
+    analyze(messages)
+
+    assert [item.id for item in messages] == original_ids
+    assert messages[0].from_id == BOB_ID
+    assert messages[1].from_id == ALICE_ID
+
+
+def test_analyzer_accepts_tuples() -> None:
+    result = ChatAnalyzer().analyze(
+        (message(1, MONDAY_0900, text="Привет"),),
+        tuple(make_participants()),
+    )
+
+    assert stats_for(result, ALICE_ID).total_messages == 1
+
+
+def test_first_message_of_chat_is_not_an_opening() -> None:
+    result = analyze([message(1, datetime(2024, 3, 4, 6, 0), text="Привет")])
+
+    alice = stats_for(result, ALICE_ID)
+    assert alice.day_openings_count == 0
+    assert alice.conversation_openings_count == 0
+
+
+def test_day_opening_pause_is_measured_across_midnight() -> None:
+    messages = [
+        bob_message(1, datetime(2024, 3, 3, 23, 30), text="Ночь"),
+        message(2, datetime(2024, 3, 4, 5, 0), text="Утро"),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, ALICE_ID).day_openings_count == 1
+    assert stats_for(result, BOB_ID).day_openings_count == 0
+
+
+def test_day_opening_pause_is_measured_regardless_of_sender() -> None:
+    messages = [
+        bob_message(1, datetime(2024, 3, 4, 3, 30), text="Ночь"),
+        message(2, datetime(2024, 3, 4, 5, 0), text="Утро"),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, ALICE_ID).day_openings_count == 1
+
+
+def test_same_participant_can_open_multiple_days() -> None:
+    messages = [
+        message(1, datetime(2024, 3, 4, 4, 0), text="Ночь"),
+        bob_message(2, datetime(2024, 3, 4, 6, 0), text="Утро"),
+        bob_message(3, datetime(2024, 3, 5, 4, 0), text="Ночь"),
+        bob_message(4, datetime(2024, 3, 5, 6, 0), text="Утро"),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, BOB_ID).day_openings_count == 2
+
+
+def test_reply_after_long_pause_does_not_prevent_next_opening() -> None:
+    messages = [
+        message(1, MONDAY_0900, text="Привет"),
+        bob_message(
+            2,
+            MONDAY_0900 + timedelta(minutes=200),
+            text="Ответ",
+            is_reply=True,
+        ),
+        message(3, MONDAY_0900 + timedelta(minutes=400), text="Новое"),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, BOB_ID).conversation_openings_count == 0
+    assert stats_for(result, ALICE_ID).conversation_openings_count == 1
+
+
+def test_short_pause_after_reply_does_not_open_conversation() -> None:
+    messages = [
+        message(1, MONDAY_0900, text="Привет"),
+        bob_message(
+            2,
+            MONDAY_0900 + timedelta(minutes=200),
+            text="Ответ",
+            is_reply=True,
+        ),
+        message(3, MONDAY_0900 + timedelta(minutes=250), text="Ещё"),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, BOB_ID).conversation_openings_count == 0
+    assert stats_for(result, ALICE_ID).conversation_openings_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Тепловая карта: все дни недели и граничные часы
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("weekday", range(7))
+def test_heatmap_has_distinct_row_for_each_weekday(weekday: int) -> None:
+    date = datetime(2024, 3, 4, 12, 0) + timedelta(days=weekday)
+
+    result = analyze([message(1, date)])
+
+    assert result.heatmap_matrix[weekday][12] == 1
+    assert sum(sum(row) for row in result.heatmap_matrix) == 1
+
+
+@pytest.mark.parametrize("hour", [0, 1, 12, 23])
+def test_heatmap_supports_day_hour_boundaries(hour: int) -> None:
+    result = analyze([message(1, datetime(2024, 3, 4, hour, 0))])
+
+    assert result.heatmap_matrix[0][hour] == 1
+
+
+def test_heatmap_counts_media_and_forwarded_messages_as_activity() -> None:
+    messages = [
+        message(1, MONDAY_0900, media_type="photo"),
+        message(2, MONDAY_0900, text="Форвард", is_forward=True),
+    ]
+
+    result = analyze(messages)
+
+    assert result.heatmap_matrix[0][9] == 2
+
+
+def test_words_by_weekday_and_hour_ignore_links_and_forwarded_text() -> None:
+    messages = [
+        message(1, datetime(2024, 3, 4, 9, 0), text="привет https://example.com"),
+        message(2, datetime(2024, 3, 4, 9, 0), text="форвард", is_forward=True),
+    ]
+
+    result = analyze(messages)
+
+    assert result.words_by_weekday[0][ALICE_ID] == 1
+    assert result.words_by_hour[9][ALICE_ID] == 1
+
+
+# ---------------------------------------------------------------------------
+# Медиа, символы и лексические границы
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("media_type", "field"),
+    [
+        ("photo", "photos_count"),
+        ("sticker", "stickers_count"),
+        ("video_file", "videos_count"),
+        ("voice_message", "voice_count"),
+        ("file", "other_media_count"),
+        ("audio_file", "other_media_count"),
+        ("animation", "other_media_count"),
+    ],
+)
+def test_media_type_increments_only_its_counter(
+    media_type: str,
+    field: str,
+) -> None:
+    result = analyze([message(1, MONDAY_0900, media_type=media_type)])
+
+    alice = stats_for(result, ALICE_ID)
+    counters = {
+        "photos_count": alice.photos_count,
+        "stickers_count": alice.stickers_count,
+        "videos_count": alice.videos_count,
+        "voice_count": alice.voice_count,
+        "other_media_count": alice.other_media_count,
+    }
+    assert counters[field] == 1
+    assert sum(counters.values()) == 1
+
+
+def test_total_characters_uses_precomputed_char_count() -> None:
+    single = message(1, MONDAY_0900, text="Текст")
+    single.char_count = 42
+
+    result = analyze([single])
+
+    alice = stats_for(result, ALICE_ID)
+    assert alice.total_characters == 42
+    assert alice.avg_chars_per_message == pytest.approx(42.0)
+
+
+def test_empty_message_text_has_zero_average_lengths() -> None:
+    result = analyze([message(1, MONDAY_0900, text="")])
+
+    alice = stats_for(result, ALICE_ID)
+    assert alice.total_messages == 1
+    assert alice.avg_chars_per_message == 0.0
+    assert alice.avg_words_per_message == 0.0
+
+
+def test_top_letters_ignore_digits_and_punctuation() -> None:
+    result = analyze([message(1, MONDAY_0900, text="a1 b2! в3")])
+
+    assert stats_for(result, ALICE_ID).top_letters == [
+        ("a", 1),
+        ("b", 1),
+        ("в", 1),
+    ]
+
+
+def test_profanity_percentage_is_zero_without_words() -> None:
+    result = analyze([message(1, MONDAY_0900, text="")])
+
+    alice = stats_for(result, ALICE_ID)
+    assert alice.profanity_count == 0
+    assert alice.profanity_percentage == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Ошибки контракта и переиспользование анализатора
+# ---------------------------------------------------------------------------
+
+
+def test_links_in_forwarded_messages_are_not_attributed_to_sender() -> None:
+    messages = [
+        message(
+            1,
+            MONDAY_0900,
+            text="https://example.com",
+            links_count=1,
+            is_forward=True,
+        ),
+        message(2, MONDAY_0900, text="https://example.org", links_count=1),
+    ]
+
+    result = analyze(messages)
+
+    assert stats_for(result, ALICE_ID).links_count == 1
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_analyze_requires_exactly_two_participants(count: int) -> None:
+    participants = [
+        ParticipantStats(user_id=f"user{index}", display_name=f"Участник {index}")
+        for index in range(count)
+    ]
+
+    with pytest.raises(ValueError):
+        ChatAnalyzer().analyze([message(1, MONDAY_0900, text="Привет")], participants)
+
+
+def test_analyze_rejects_duplicate_participant_ids() -> None:
+    participants = [
+        ParticipantStats(
+            user_id=ALICE_ID,
+            display_name=ALICE_NAME,
+            is_requester=True,
+        ),
+        ParticipantStats(user_id=ALICE_ID, display_name="Дубль"),
+    ]
+
+    with pytest.raises(ValueError):
+        ChatAnalyzer().analyze([message(1, MONDAY_0900, text="Привет")], participants)
+
+
+def test_analyzer_reuse_does_not_leak_stats_between_runs() -> None:
+    analyzer = ChatAnalyzer()
+    participants = make_participants()
+
+    first = analyzer.analyze([message(1, MONDAY_0900, text="Привет")], participants)
+    second = analyzer.analyze([message(2, MONDAY_0900, text="Пока")], participants)
+
+    assert stats_for(first, ALICE_ID).total_messages == 1
+    assert stats_for(second, ALICE_ID).total_messages == 1
+    assert stats_for(second, BOB_ID).total_messages == 0
+    assert stats_for(second, ALICE_ID).total_words == 1
