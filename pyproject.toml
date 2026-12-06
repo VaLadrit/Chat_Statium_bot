@@ -25,6 +25,6 @@ test = [
 include = ["bot*", "core*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = [".tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
